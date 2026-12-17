@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Live phone</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0d0d0d);--ink:light-dark(#111,#f4f4f4);--field:light-dark(#b8f5d0,#12281c);--line:light-dark(#d9d9d9,#333)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;display:grid;grid-template-columns:minmax(0,1fr) 260px;height:100dvh;overflow:hidden}
+#stage{background:var(--field);display:grid;place-items:center;padding:16px;overflow:hidden}
+canvas{max-width:100%;max-height:calc(100dvh - 32px);border:10px solid #111;border-radius:36px;background:#111;box-shadow:0 24px 60px rgb(0 0 0/.28);touch-action:none;outline:none}
+aside{padding:24px 20px;display:flex;flex-direction:column;gap:20px;overflow:hidden}
+h1{font:700 32px/1.05 'Space Grotesk',Inter,system-ui,sans-serif;margin:0}
+p{margin:0}
+#status{font-weight:500}
+#status::before{content:'';display:inline-block;width:10px;height:10px;border-radius:50%;background:#1c9c56;margin-right:8px}
+#status[data-state=building]::before,#status[data-state=waiting]::before{background:#e0a100;animation:blink 1s infinite alternate}
+#status[data-state=error]::before{background:#d93025}
+@keyframes blink{to{opacity:.25}}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+button{font:500 16px Inter,system-ui,sans-serif;min-height:44px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink);padding:0 8px;cursor:pointer}
+button:hover{border-color:var(--ink)}
+:focus-visible{outline:3px solid #1c9c56;outline-offset:2px}
+pre{margin:0;flex:1;font:13px/1.45 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;overflow-y:auto;border-top:1px solid var(--line);padding-top:12px}
+@media(max-width:640px){body{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) 250px}canvas{max-height:calc(100dvh - 282px)}aside{padding:14px 16px;gap:10px}h1{display:none}.row{grid-template-columns:repeat(4,1fr)}}
+@media(prefers-reduced-motion:reduce){*,*::before{animation:none!important}}
+</style></head><body>
+<main id="stage"><canvas id="screen" width="360" height="780" tabindex="0" aria-label="The phone's screen. Click to tap, drag to swipe, type to enter text."></canvas></main>
+<aside>
+  <h1>Live phone</h1>
+  <p id="status" data-state="waiting" aria-live="polite">Connecting…</p>
+  <div class="row">
+    <button id="back">Back</button><button id="home">Home</button>
+    <button id="reload">Reload</button><button id="restart">Restart</button>
+  </div>
+  <pre id="log" aria-label="App messages"></pre>
+</aside>
+<script>
+{
+const $ = id => document.getElementById(id);
+const screen = $('screen'), ink = screen.getContext('2d');
+let socket, decoder, time = 0;
+
+const show = (state, text) => { $('status').dataset.state = state; $('status').textContent = text; };
+
+// ---- picture
+const newDecoder = config => {
+  if (!window.VideoDecoder) return show('error', 'This browser cannot show the screen. Use Chrome or Edge');
+  // Profile and level sit right after the SPS marker (00 00 01 x7).
+  const at = config.findIndex((b, i) => b === 1 && !config[i - 1] && (config[i + 1] & 31) === 7) + 2;
+  const codec = 'avc1.' + [...config.slice(at, at + 3)].map(b => b.toString(16).padStart(2, '0')).join('');
+  decoder = new VideoDecoder({
+    output: frame => {
+      if (screen.width !== frame.displayWidth || screen.height !== frame.displayHeight) {
+        screen.width = frame.displayWidth;
+        screen.height = frame.displayHeight;
+      }
+      ink.drawImage(frame, 0, 0);
+      frame.close();
+    },
+    error: () => { decoder = null; send([17]); }, // ask for a complete picture and go on
+  });
+  decoder.configure({codec, optimizeForLatency: true});
+};
+const onVideo = data => {
+  const key = data[0] === 1;
+  const picture = data.subarray(1);
+  if (key && (!decoder || decoder.state === 'closed')) newDecoder(picture);
+  if (!decoder || decoder.state !== 'configured' || (!key && !time)) return;
+  decoder.decode(new EncodedVideoChunk({type: key ? 'key' : 'delta', timestamp: time += 16666, data: picture}));
+};
+
+// ---- touch and keys, in scrcpy's message format
+const send = bytes => socket?.readyState === 1 && socket.send(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+const key = code => { for (const up of [0, 1]) send([0, up, 0, 0, 0, code, 0, 0, 0, 0, 0, 0, 0, 0]); };
+const touch = (action, e) => {
+  const box = screen.getBoundingClientRect(), border = 10;
+  const put = (v, size, max) => Math.max(0, Math.min(max - 1, Math.round((v - border) / (size - 2 * border) * max)));
+  const m = new DataView(new ArrayBuffer(32));
+  m.setUint8(0, 2);
+  m.setUint8(1, action);
+  m.setBigInt64(2, -2n); // one finger
+  m.setInt32(10, put(e.clientX - box.left, box.width, screen.width));
+  m.setInt32(14, put(e.clientY - box.top, box.height, screen.height));
+  m.setUint16(18, screen.width);
+  m.setUint16(20, screen.height);
+  m.setUint16(22, action === 1 ? 0 : 0xffff);
+  send(new Uint8Array(m.buffer));
+};
+screen.onpointerdown = e => { screen.setPointerCapture(e.pointerId); touch(0, e); };
+screen.onpointermove = e => screen.hasPointerCapture(e.pointerId) && touch(2, e);
+screen.onpointerup = screen.onpointercancel = e => touch(1, e);
+screen.onkeydown = e => {
+  const codes = {Enter: 66, Backspace: 67, ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22, Escape: 4};
+  if (codes[e.key]) key(codes[e.key]);
+  else if ([...e.key].length === 1 && !e.ctrlKey && !e.metaKey) {
+    const text = new TextEncoder().encode(e.key);
+    send([1, 0, 0, 0, text.length, ...text]);
+  } else return;
+  e.preventDefault();
+};
+$('back').onclick = () => key(4);
+$('home').onclick = () => key(3);
+$('reload').onclick = () => socket?.send('reload');
+$('restart').onclick = () => socket?.send('restart');
+
+// ---- connection
+const connect = () => {
+  socket = new WebSocket(`ws://${location.host}/ws`);
+  socket.binaryType = 'arraybuffer';
+  $('log').textContent = '';
+  socket.onmessage = e => {
+    if (typeof e.data !== 'string') return onVideo(new Uint8Array(e.data));
+    const m = JSON.parse(e.data);
+    if (m.status?.text) show(m.status.state, m.status.text);
+    if (m.log) {
+      const box = $('log');
+      const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+      box.append(m.log + '\n');
+      while (box.childNodes.length > 300) box.firstChild.remove();
+      if (atEnd) box.scrollTop = box.scrollHeight;
+    }
+  };
+  socket.onclose = () => {
+    time = 0;
+    if (decoder && decoder.state !== 'closed') decoder.close();
+    decoder = null;
+    show('waiting', 'Live phone is not running. Open start-live on the computer');
+    setTimeout(connect, 1500);
+  };
+};
+connect();
+}
+</script></body></html>

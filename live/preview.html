@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Live app preview</title>
+<meta name="claude:search" content="A live phone preview of a Flutter app. The real app runs inside a phone frame and can be tapped and used. Buttons change the phone size, rotate it and restart the app, and a status line shows what is being built. Also called an emulator or app simulator.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@700&display=swap');
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0d0d0d);--ink:light-dark(#111,#f4f4f4);--field:light-dark(#b8f5d0,#12281c);--line:light-dark(#d9d9d9,#333);--bad:light-dark(#b3261e,#ff9d94)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;display:grid;grid-template-columns:minmax(0,1fr) 260px;height:100dvh;overflow:hidden}
+#stage{background:var(--field);position:relative;overflow:hidden}
+#phone{position:absolute;left:50%;top:50%;transform-origin:0 0;background:#111;border-radius:52px;padding:12px;box-shadow:0 24px 60px rgb(0 0 0/.28)}
+#phone iframe{display:block;border:0;border-radius:40px;background:#fff}
+#cover{position:absolute;inset:12px;border-radius:40px;background:#fff;color:#111;display:grid;place-items:center;text-align:center;padding:24px}
+#cover[hidden]{display:none}
+aside{padding:24px 20px;display:flex;flex-direction:column;gap:20px;overflow-y:auto}
+h1{font:700 32px/1.05 'Space Grotesk',Inter,sans-serif;margin:0}
+p{margin:0}
+#status{font-weight:500}
+#status::before{content:'';display:inline-block;width:10px;height:10px;border-radius:50%;background:#1c9c56;margin-right:8px}
+#status[data-state=building]::before{background:#e0a100;animation:blink 1s infinite alternate}
+#status[data-state=error]::before{background:#d93025}
+@keyframes blink{to{opacity:.25}}
+small{font-size:13px;display:block;opacity:.75}
+.row{display:grid;gap:8px}
+button,select{font:500 16px Inter,system-ui,sans-serif;min-height:44px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink);padding:0 12px;width:100%;cursor:pointer}
+button:hover,select:hover{border-color:var(--ink)}
+:focus-visible{outline:3px solid #1c9c56;outline-offset:2px}
+#problem{color:var(--bad);font-size:14px;overflow-wrap:anywhere;white-space:pre-wrap;max-height:180px;overflow-y:auto}
+@media(max-width:640px){body{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}aside{padding:14px 16px;gap:10px}h1{font-size:22px}.row{grid-template-columns:1.4fr 1fr 1fr}.hint{display:none}}
+@media(prefers-reduced-motion:reduce){*,*::before{animation:none!important}}
+</style></head><body>
+<main id="stage"><div id="phone"><iframe id="app" title="The app, running live" allow="fullscreen"></iframe><div id="cover">Starting the app…</div></div></main>
+<aside>
+  <h1>Live app</h1>
+  <div aria-live="polite"><p id="status" data-state="ready">Waiting for the first build</p><small id="when"></small></div>
+  <div class="row">
+    <select id="size" aria-label="Phone size">
+      <option value="412x915">Android</option><option value="393x852">iPhone</option>
+      <option value="360x640">Small</option><option value="800x1280">Tablet</option>
+    </select>
+    <button id="turn">Rotate</button>
+    <button id="again">Restart</button>
+  </div>
+  <p id="problem" role="alert"></p>
+  <small class="hint">This is the real app. Tap, scroll and type in it. Camera, notifications and internet data need the USB phone view.</small>
+</aside>
+<script>
+{
+const $ = id => document.getElementById(id);
+const frame = $('app');
+let saved = {size: '412x915', turned: false};
+try { saved = {...saved, ...JSON.parse(localStorage.getItem('live-phone'))}; } catch {}
+
+const fit = () => {
+  let [w, h] = $('size').value.split('x').map(Number);
+  if (saved.turned) [w, h] = [h, w];
+  frame.style.width = w + 'px';
+  frame.style.height = h + 'px';
+  const box = $('stage').getBoundingClientRect();
+  const scale = Math.min(1, (box.width - 32) / (w + 24), (box.height - 32) / (h + 24));
+  $('phone').style.transform = `scale(${scale}) translate(-50%,-50%)`;
+};
+const keep = () => {
+  saved.size = $('size').value;
+  try { localStorage.setItem('live-phone', JSON.stringify(saved)); } catch {}
+  fit();
+};
+const start = hash => {
+  $('problem').textContent = '';
+  $('cover').hidden = false;
+  $('cover').textContent = 'Starting the app…';
+  frame.src = 'app/index.html' + (hash || '');
+};
+
+$('size').value = saved.size;
+$('size').onchange = keep;
+$('turn').onclick = () => { saved.turned = !saved.turned; keep(); };
+// Same address again would not reload, so reload the frame itself.
+$('again').onclick = () => { $('cover').hidden = false; frame.contentWindow.location.reload(); };
+const watchStage = new ResizeObserver(fit);
+watchStage.observe($('stage'));
+
+addEventListener('message', e => {
+  if (e.source !== frame.contentWindow || !e.data?.live) return;
+  if (e.data.live === 'ready') $('cover').hidden = true;
+  if (e.data.live === 'error') {
+    $('problem').textContent = String(e.data.text).slice(0, 1500);
+    $('cover').textContent = 'The app stopped. See the message beside it.';
+  }
+});
+
+// After an update the page reloads; go back to the same screen when the app uses routes.
+const hot = window.claude?.hot;
+hot?.snapshot?.(() => { try { return {hash: frame.contentWindow.location.hash}; } catch { return {}; } });
+hot?.ready ? hot.ready(d => start(d?.hash)) : start(hot?.data?.hash);
+
+(async () => {
+  const db = await window.claude?.use?.('db');
+  db?.doc('live/status').onSnapshot(snap => {
+    if (!snap.exists) return;
+    const s = snap.data();
+    $('status').textContent = s.text;
+    $('status').dataset.state = s.state;
+    $('when').textContent = s.at ? 'Updated ' + new Date(s.at).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}) : '';
+  });
+})();
+}
+</script></body></html>
